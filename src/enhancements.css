@@ -3631,7 +3631,7 @@ button.collapsible-content-block__toggle:hover {
 
 @media (max-width: 760px) {
   .workspace-empty {
-    padding: 18px 14px calc(94px + env(safe-area-inset-bottom));
+    padding: 18px 14px 26px;
   }
 
   .workspace-empty-panel {

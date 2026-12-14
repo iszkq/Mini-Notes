@@ -7282,11 +7282,6 @@ button.note-breadcrumb__item:hover {
     font-size: 1.7rem;
   }
 
-  .app-shell.workspace-focused {
-    display: block;
-    padding-bottom: calc(68px + env(safe-area-inset-bottom));
-  }
-
   .workspace-focused .sidebar {
     position: fixed;
     top: auto;
@@ -7444,6 +7439,7 @@ button.note-breadcrumb__item:hover {
   .app-shell.sidebar-collapsed,
   .app-shell.workspace-focused {
     --sidebar-width: 100%;
+    --mobile-bottom-nav-height: calc(68px + env(safe-area-inset-bottom));
     display: block;
     width: 100%;
     height: 100dvh;
@@ -7455,7 +7451,8 @@ button.note-breadcrumb__item:hover {
 
   .workspace {
     width: 100%;
-    height: 100dvh;
+    /* The fixed navigation sits below the scrollport, not over its last lines. */
+    height: calc(100% - var(--mobile-bottom-nav-height));
     min-height: 0;
     overflow-x: hidden;
     overflow-y: auto;
@@ -7472,7 +7469,7 @@ button.note-breadcrumb__item:hover {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: end;
-    height: calc(68px + env(safe-area-inset-bottom));
+    height: var(--mobile-bottom-nav-height);
     padding: 6px 8px max(7px, env(safe-area-inset-bottom));
     border-top: 1px solid rgba(92, 104, 99, 0.14);
     background: rgba(248, 247, 243, 0.94);
@@ -7812,7 +7809,7 @@ button.note-breadcrumb__item:hover {
 
   .page {
     width: 100%;
-    padding: 22px 16px calc(92px + env(safe-area-inset-bottom));
+    padding: 22px 16px 24px;
   }
 
   .page.has-comments {
@@ -7903,7 +7900,7 @@ button.note-breadcrumb__item:hover {
 
   .notes-overview {
     width: 100%;
-    padding: 22px 14px calc(94px + env(safe-area-inset-bottom));
+    padding: 22px 14px 26px;
   }
 
   .notes-overview__hero {
@@ -8785,6 +8782,6 @@ button.note-breadcrumb__item:hover {
     position: fixed;
     top: auto;
     right: 12px;
-    bottom: calc(72px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mobile-bottom-nav-height) + 4px);
   }
 }
