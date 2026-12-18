@@ -60,10 +60,10 @@ import {
 import { createPortal } from "react-dom";
 import {
   ApiError,
-  createNote,
-  deleteNote,
-  disableShare,
-  enableShare,
+  createNote as apiCreateNote,
+  deleteNote as apiDeleteNote,
+  disableShare as apiDisableShare,
+  enableShare as apiEnableShare,
   getNote,
   getPublicNote,
   getStatus,
@@ -72,7 +72,7 @@ import {
   logout,
   moveNote,
   register,
-  updateNote
+  updateNote as apiUpdateNote
 } from "./api";
 import { collectNoteComments } from "./comments";
 import { lastLocalDraftId, readLocalDraft, removeLocalDraft, retryableSaveStatus, sameEditableNote, writeLocalDraft } from "./localDrafts";
@@ -187,6 +187,7 @@ type CategoryTreeItem = {
 const SIDEBAR_GROUP_PAGE_SIZE = 80;
 const SIDEBAR_GROUP_PAGE_STEP = 80;
 const SIDEBAR_SEARCH_PAGE_SIZE = 120;
+const NOTES_REFRESH_INTERVAL_MS = 15_000;
 const UNCATEGORIZED_GROUP_KEY = "__uncategorized__";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "mini-notes-sidebar-collapsed";
 const PUBLIC_PASSWORD_STORAGE_PREFIX = "mini-notes-public-password:";
@@ -307,14 +308,14 @@ function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [isBooting, setIsBooting] = useState(!isPublicView);
   const [isLoadingNote, setIsLoadingNote] = useState(false);
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [notes, setNotesState] = useState<NoteSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Note | null>(null);
   const [pageHistory, setPageHistory] = useState<PageHistoryState>(() =>
     createEmptyPageHistory(null)
   );
   const [query, setQuery] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirtyState] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [appError, setAppError] = useState<string | null>(null);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -376,6 +377,7 @@ function App() {
   const authSessionEpochRef = useRef(0);
   const navigationIntentRef = useRef(0);
   const loadNoteRequestRef = useRef(0);
+  const pendingNoteLoadRef = useRef(false);
   const publicNoteRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(null);
   const draftRef = useRef<Note | null>(null);
@@ -408,6 +410,8 @@ function App() {
   const dragAutoScrollStateRef = useRef<DragAutoScrollState | null>(null);
   const touchDragPointerRef = useRef<number | null>(null);
   const notesRef = useRef<NoteSummary[]>([]);
+  const dirtyRef = useRef(false);
+  const noteMutationsRef = useRef({ pending: 0, version: 0 });
   const noteSaveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const noteSavePendingCountRef = useRef(0);
   const noteSaveRequestsRef = useRef<Map<string, Promise<boolean>>>(new Map());
@@ -437,9 +441,38 @@ function App() {
     dropTargetRef.current = dropTarget;
   }, [dropTarget]);
 
-  useEffect(() => {
-    notesRef.current = notes;
-  }, [notes]);
+  const setNotes = useCallback((value: NoteSummary[] | ((current: NoteSummary[]) => NoteSummary[])) => {
+    const next = typeof value === "function" ? value(notesRef.current) : value;
+    notesRef.current = next;
+    setNotesState(next);
+  }, []);
+
+  const setDirty = useCallback((value: boolean) => {
+    dirtyRef.current = value;
+    setDirtyState(value);
+  }, []);
+
+  // An in-flight read must not replace the results of a concurrent local write.
+  const { createNote, deleteNote, disableShare, enableShare, updateNote } = useMemo(() => {
+    const track = <Args extends unknown[], Result>(mutate: (...args: Args) => Promise<Result>) =>
+      async (...args: Args): Promise<Result> => {
+        const mutations = noteMutationsRef.current;
+        mutations.pending += 1;
+        mutations.version += 1;
+        try {
+          return await mutate(...args);
+        } finally {
+          mutations.pending -= 1;
+        }
+      };
+    return {
+      createNote: track(apiCreateNote),
+      deleteNote: track(apiDeleteNote),
+      disableShare: track(apiDisableShare),
+      enableShare: track(apiEnableShare),
+      updateNote: track(apiUpdateNote)
+    };
+  }, []);
 
   const updateDropTarget = useCallback((nextTarget: NoteDropTarget | null) => {
     if (areDropTargetsEqual(dropTargetRef.current, nextTarget)) {
@@ -523,6 +556,7 @@ function App() {
     authSessionEpochRef.current += 1;
     navigationIntentRef.current += 1;
     loadNoteRequestRef.current += 1;
+    pendingNoteLoadRef.current = false;
     setSessionUser(null);
     sessionUserRef.current = null;
     hasUsersRef.current = nextHasUsers;
@@ -538,6 +572,7 @@ function App() {
     setIsLocked(true);
     setIsLoadingNote(false);
     setNotes([]);
+    setDirty(false);
     draftRef.current = null;
     selectedIdRef.current = null;
     lastPageSnapshotRef.current = null;
@@ -565,12 +600,13 @@ function App() {
     setDraggedNoteId(null);
     draggedNoteIdRef.current = null;
     updateDropTarget(null);
-  }, [resetPageHistory, updateDropTarget]);
+  }, [resetPageHistory, setDirty, setNotes, updateDropTarget]);
 
   const loadNote = useCallback(
     async (id: string) => {
       const requestId = loadNoteRequestRef.current + 1;
       loadNoteRequestRef.current = requestId;
+      pendingNoteLoadRef.current = true;
       setIsLoadingNote(true);
       setFailedNoteId(null);
       setLocalDraftSaved(false);
@@ -632,11 +668,12 @@ function App() {
         }
       } finally {
         if (loadNoteRequestRef.current === requestId) {
+          pendingNoteLoadRef.current = false;
           setIsLoadingNote(false);
         }
       }
     },
-    [handleLoggedOut, resetPageHistory]
+    [handleLoggedOut, resetPageHistory, setDirty]
   );
 
   const bootstrap = useCallback(async () => {
@@ -695,7 +732,116 @@ function App() {
     } finally {
       setIsBooting(false);
     }
-  }, [handleLoggedOut, loadNote, resetPageHistory]);
+  }, [handleLoggedOut, loadNote, resetPageHistory, setDirty, setNotes]);
+
+  const sessionUserId = sessionUser?.id;
+  useEffect(() => {
+    if (!sessionUserId || isPublicView || isLocked || isBooting || bootstrapError || workspaceView !== "notes") {
+      return;
+    }
+
+    const controller = new AbortController();
+    let refreshing = false;
+    let composing = false;
+    const hasPendingWrite = () => noteMutationsRef.current.pending > 0 ||
+      noteSavePendingCountRef.current > 0 || noteMoveQueuesRef.current.size > 0;
+
+    const refreshNotes = async () => {
+      if (refreshing || controller.signal.aborted || document.visibilityState !== "visible" ||
+          !navigator.onLine || pendingNoteLoadRef.current || hasPendingWrite()) {
+        return;
+      }
+
+      const sessionEpoch = authSessionEpochRef.current;
+      const navigationIntent = navigationIntentRef.current;
+      const loadRequest = loadNoteRequestRef.current;
+      const writeVersion = noteMutationsRef.current.version;
+      const previousNotes = notesRef.current;
+      const isCurrent = () => !controller.signal.aborted && document.visibilityState === "visible" &&
+        sessionUserRef.current?.id === sessionUserId && authSessionEpochRef.current === sessionEpoch &&
+        navigationIntentRef.current === navigationIntent && loadNoteRequestRef.current === loadRequest &&
+        !pendingNoteLoadRef.current && noteMutationsRef.current.version === writeVersion && !hasPendingWrite();
+
+      refreshing = true;
+      try {
+        const remoteNotes = (await listNotes(controller.signal)).map(normalizeNoteSummary);
+        if (!isCurrent() || notesRef.current !== previousNotes) return;
+
+        const currentDraft = draftRef.current;
+        const remoteSummary = currentDraft ? remoteNotes.find((note) => note.id === currentDraft.id) : null;
+        const protectDraft = dirtyRef.current || saveBlockedRef.current || composing;
+        // Refresh the rest of the workspace without replacing the selected page's unsaved edits.
+        const localSummary = protectDraft && currentDraft
+          ? previousNotes.find((note) => note.id === currentDraft.id) : null;
+        const nextNotes = localSummary
+          ? remoteSummary
+            ? remoteNotes.map((note) => note.id === localSummary.id ? localSummary : note)
+            : [localSummary, ...remoteNotes]
+          : remoteNotes;
+        if (JSON.stringify(nextNotes) !== JSON.stringify(previousNotes)) setNotes(nextNotes);
+
+        if (!currentDraft || protectDraft) return;
+        if (!remoteSummary) {
+          acknowledgedNotesRef.current.delete(currentDraft.id);
+          revisionRef.current += 1;
+          selectedIdRef.current = null;
+          draftRef.current = null;
+          lastPageSnapshotRef.current = null;
+          setSelectedId(null);
+          setDraft(null);
+          setNotesBrowserLocation((location) => location.kind === "page" ? { kind: "root" } : location);
+          setShareOpen(false);
+          setFindReplaceOpen(false);
+          setSaveStatus("idle");
+          resetPageHistory(null);
+          return;
+        }
+
+        if (remoteSummary.updatedAt === currentDraft.updatedAt) return;
+        const revision = revisionRef.current;
+        const latest = normalizeNote(await getNote(currentDraft.id, controller.signal));
+        if (!isCurrent() || dirtyRef.current || saveBlockedRef.current || composing ||
+            revisionRef.current !== revision || draftRef.current !== currentDraft) return;
+
+        acknowledgedNotesRef.current.set(latest.id, latest);
+        draftRef.current = latest;
+        lastPageSnapshotRef.current = clonePageSnapshot(latest);
+        setDraft(latest);
+        if (!sameEditableNote(currentDraft, latest)) resetPageHistory(latest.id);
+        // BlockNote reads its document only on mount. Don't reset it for metadata-only changes.
+        if (JSON.stringify(currentDraft.content) !== JSON.stringify(latest.content)) {
+          setEditorDocumentVersion((value) => value + 1);
+        }
+      } catch {
+        // A background read failure should not interrupt editing or clear local state.
+        // The next foreground event or poll will retry.
+      } finally {
+        refreshing = false;
+      }
+    };
+
+    const refresh = () => { void refreshNotes(); };
+    const onCompositionStart = () => { composing = true; };
+    const onCompositionEnd = () => { composing = false; };
+    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("compositionstart", onCompositionStart, true);
+    document.addEventListener("compositionend", onCompositionEnd, true);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("pageshow", refresh);
+    window.addEventListener("online", refresh);
+    const timer = window.setInterval(refresh, NOTES_REFRESH_INTERVAL_MS);
+    refresh();
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("compositionstart", onCompositionStart, true);
+      document.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("pageshow", refresh);
+      window.removeEventListener("online", refresh);
+    };
+  }, [bootstrapError, isBooting, isLocked, isPublicView, resetPageHistory, sessionUserId, setNotes, workspaceView]);
 
   useEffect(() => {
     if (isPublicView) {
@@ -1265,7 +1411,6 @@ function App() {
             sortOrder: currentSummary?.sortOrder ?? saved.sortOrder
           };
           const nextNotes = updateSummary(notesRef.current, positionSafeSaved);
-          notesRef.current = nextNotes;
           setNotes(nextNotes);
           const isCurrentRevision =
             selectedIdRef.current !== queuedSnapshot.id || revisionRef.current === revision;
@@ -1319,7 +1464,7 @@ function App() {
       noteSaveQueueRef.current = trackedSave;
       return trackedSave;
     },
-    [handleLoggedOut, persistDraft]
+    [handleLoggedOut, persistDraft, setDirty, setNotes, updateNote]
   );
 
   useEffect(() => {
@@ -1473,7 +1618,7 @@ function App() {
         );
       }
     },
-    [pushPageHistorySnapshot]
+    [pushPageHistorySnapshot, setDirty, setNotes]
   );
 
   const attachTitleInput = useCallback((editor: HTMLDivElement | null) => {
@@ -1592,7 +1737,7 @@ function App() {
       acknowledgedNotesRef.current.set(savedParent.id, savedParent);
       setNotes((current) => updateSummary(current, savedParent));
     },
-    [editDraft, notes]
+    [editDraft, notes, setNotes, updateNote]
   );
 
   const syncChildPageLinks = useCallback(
@@ -1650,7 +1795,7 @@ function App() {
         );
       }
     },
-    [notes]
+    [deleteNote, notes, setNotes]
   );
 
   const handleEditorContentChange = useCallback(
@@ -1685,7 +1830,7 @@ function App() {
     setEditorDocumentVersion((current) => current + 1);
     setDraft(nextDraft);
     setNotes((current) => updateSummary(current, nextDraft));
-  }, []);
+  }, [setDirty, setNotes]);
 
   const undoPageChange = useCallback(() => {
     const currentDraft = draftRef.current;
@@ -2053,7 +2198,6 @@ function App() {
       const nextNotes = notesRef.current.map((note) =>
         note.id === noteId ? { ...note, parentId, sortOrder, updatedAt } : note
       );
-      notesRef.current = nextNotes;
       setNotes(nextNotes);
 
       if (selectedIdRef.current !== noteId) {
@@ -2069,7 +2213,7 @@ function App() {
       draftRef.current = nextDraft;
       setDraft(nextDraft);
     },
-    []
+    [setNotes]
   );
 
   const queueRecordMove = useCallback(
@@ -2718,7 +2862,7 @@ function App() {
         setAppError("新页面创建失败。");
       }
     }
-  }, [dirty, draft, handleLoggedOut, hasUsers, loadNote, revealSidebarRecord, saveDraft]);
+  }, [createNote, dirty, draft, handleLoggedOut, hasUsers, loadNote, revealSidebarRecord, saveDraft, setNotes]);
 
   const createSubPage = useCallback(
     async (parentId: string): Promise<NoteSummary> => {
@@ -2761,7 +2905,7 @@ function App() {
         throw new Error(message);
       }
     },
-    [getSidebarGroupKey, handleLoggedOut, hasUsers, revealSidebarRecord]
+    [createNote, getSidebarGroupKey, handleLoggedOut, hasUsers, revealSidebarRecord, setNotes]
   );
 
   const createCategory = useCallback(async (parentId: string | null = null) => {
@@ -2815,7 +2959,7 @@ function App() {
         setAppError("新建分类失败。");
       }
     }
-  }, [dirty, draft, handleLoggedOut, hasUsers, revealSidebarRecord, saveDraft]);
+  }, [createNote, dirty, draft, handleLoggedOut, hasUsers, revealSidebarRecord, saveDraft, setNotes]);
 
   const archiveCurrent = useCallback(async () => {
     if (!draft) {
@@ -2838,7 +2982,6 @@ function App() {
       const remaining = notesRef.current
         .filter((note) => note.id !== archivedId)
         .map((note) => (note.parentId === archivedId ? { ...note, parentId: null } : note));
-      notesRef.current = remaining;
       setNotes(remaining);
 
       const wasSelected = selectedIdRef.current === archivedId;
@@ -2882,12 +3025,15 @@ function App() {
       }
     }
   }, [
+    deleteNote,
     draft,
     handleLoggedOut,
     hasUsers,
     loadNote,
     reportPageLinkSyncError,
     resetPageHistory,
+    setDirty,
+    setNotes,
     syncParentPageLink
   ]);
 
@@ -2935,7 +3081,7 @@ function App() {
         }
       }
     },
-    [dirty, draft, editingCategoryId, handleLoggedOut, hasUsers, saveDraft]
+    [deleteNote, dirty, draft, editingCategoryId, handleLoggedOut, hasUsers, saveDraft, setNotes]
   );
 
   const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
@@ -3078,7 +3224,7 @@ function App() {
         setEditingCategoryTitle("");
       }
     },
-    [editingCategoryTitle, handleLoggedOut, hasUsers]
+    [editingCategoryTitle, handleLoggedOut, hasUsers, setNotes, updateNote]
   );
 
   const openSharePanel = () => {
@@ -3141,7 +3287,6 @@ function App() {
             }
           : note
       );
-      notesRef.current = nextNotes;
       setNotes(nextNotes);
 
       if (selectedIdRef.current === targetId && draftRef.current?.id === targetId) {
@@ -3202,7 +3347,6 @@ function App() {
             }
           : note
       );
-      notesRef.current = nextNotes;
       setNotes(nextNotes);
 
       if (selectedIdRef.current === targetId && draftRef.current?.id === targetId) {
@@ -3393,7 +3537,6 @@ function App() {
             }
           : item
       );
-      notesRef.current = nextNotes;
       setNotes(nextNotes);
 
       if (selectedIdRef.current === saved.id && draftRef.current?.id === saved.id) {
@@ -3442,7 +3585,6 @@ function App() {
       const remaining = notesRef.current
         .filter((item) => item.id !== note.id)
         .map((item) => (item.parentId === note.id ? { ...item, parentId: null } : item));
-      notesRef.current = remaining;
       setNotes(remaining);
 
       const wasSelected = selectedIdRef.current === note.id;

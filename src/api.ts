@@ -104,12 +104,12 @@ export async function logout(): Promise<{ ok: true }> {
   });
 }
 
-export async function listNotes(): Promise<NoteSummary[]> {
-  return apiRequest("/api/notes");
+export async function listNotes(signal?: AbortSignal): Promise<NoteSummary[]> {
+  return apiRequest("/api/notes", { signal });
 }
 
-export async function getNote(id: string): Promise<Note> {
-  return apiRequest(`/api/notes/${encodeURIComponent(id)}`);
+export async function getNote(id: string, signal?: AbortSignal): Promise<Note> {
+  return apiRequest(`/api/notes/${encodeURIComponent(id)}`, { signal });
 }
 
 export async function getPublicNote(shareToken: string, noteId?: string | null, password?: string): Promise<Note> {

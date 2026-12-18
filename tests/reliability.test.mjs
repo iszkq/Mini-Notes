@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 // Load the actual TypeScript sources under Node 22 as well as newer runtimes.
@@ -24,6 +25,23 @@ function load(file, extra = "") {
 const worker = load(resolve(root, "src/worker.ts"), `\nexport { truncateUtf8, extractNoteSummary, extractSearchTextFromBlocks, extractUploadIdFromUrl, materializeEmbeddedUploads, readNoteContent, listNotes, createNote, updateNote, hydratePageLinkValue, rewriteValueForPublicShare, persistNoteContent, serializeNoteWithContent };`);
 const drafts = load(resolve(root, "src/localDrafts.ts"));
 const textBlocks = (text) => [{ type: "paragraph", content: [{ type: "text", text }] }];
+
+test("the service worker never intercepts authenticated notes API reads", () => {
+  const handlers = {};
+  runInNewContext(readFileSync(resolve(root, "public/sw.js"), "utf8"), {
+    URL,
+    self: {
+      location: { origin: "https://notes.test" },
+      addEventListener: (name, handler) => { handlers[name] = handler; }
+    }
+  });
+  for (const path of ["/api/notes", "/api/notes/my-note", "/api/notes?example=1"]) {
+    handlers.fetch({
+      request: { url: `https://notes.test${path}`, method: "GET", mode: "cors" },
+      respondWith: () => assert.fail("an API request was handled by the shell cache")
+    });
+  }
+});
 
 test("UTF-8 truncation preserves whole code points at every boundary", () => {
   for (const text of ["hello", "中文测试", "a😀中é", "\ud800z", "👨‍👩‍👧‍👦"]) {
